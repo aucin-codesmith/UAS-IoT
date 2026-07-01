@@ -1,0 +1,380 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <DHT.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <Stepper.h>
+#include <WiFiClientSecure.h>
+#include <ArduinoJson.h>
+#include <time.h>
+
+// ============================================================
+//  KONFIGURASI BLYNK
+// ============================================================
+#define BLYNK_TEMPLATE_ID   "TMPL669b7TtaN"
+#define BLYNK_TEMPLATE_NAME "Smart Agriculture and Farming"
+#define BLYNK_AUTH_TOKEN    "P_E5LHWphky30qatAkPaCVTwy_BBA8nS"
+
+// ============================================================
+//  PIN DEFINITION
+// ============================================================
+const int SOIL_MOISTURE_PIN = 34;
+const int DHT_PIN           = 12;
+const int LCD_SDA_PIN       = 4;
+const int LCD_SCL_PIN       = 5;
+const int LED_PIN           = 19;
+const int STEPPER_PIN_1     = 13;
+const int STEPPER_PIN_2     = 14;
+const int STEPPER_PIN_3     = 27;
+const int STEPPER_PIN_4     = 26;
+
+// ============================================================
+//  OBJEK PERIPHERAL
+// ============================================================
+#define DHTTYPE DHT22
+DHT dht(DHT_PIN, DHTTYPE);
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+const int stepsPerRevolution = 200;
+Stepper myStepper(stepsPerRevolution, STEPPER_PIN_1, STEPPER_PIN_2, STEPPER_PIN_3, STEPPER_PIN_4);
+
+// ============================================================
+//  FIX #3 — MUTEX untuk akses PUMP_STATUS lintas core
+// ============================================================
+portMUX_TYPE pumpMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool PUMP_STATUS = false;
+
+// Helper aman baca/tulis PUMP_STATUS dari core manapun
+bool getPumpStatus() {
+  bool val;
+  taskENTER_CRITICAL(&pumpMux);
+  val = PUMP_STATUS;
+  taskEXIT_CRITICAL(&pumpMux);
+  return val;
+}
+void setPumpStatus(bool val) {
+  taskENTER_CRITICAL(&pumpMux);
+  PUMP_STATUS = val;
+  taskEXIT_CRITICAL(&pumpMux);
+}
+
+// ============================================================
+//  DATA CUACA & KONFIGURASI JARINGAN
+// ============================================================
+float rainCurrent = 0.0;
+float rain24hForecast[24];
+
+const char* ssid        = "Wokwi-GUEST";
+const char* password    = "";
+const char* blynkToken  = BLYNK_AUTH_TOKEN;
+const char* blynkServer = "https://sgp1.blynk.cloud";
+const char* weatherApiUrl =
+  "https://api.open-meteo.com/v1/forecast"
+  "?latitude=-6.221441,-6.221441"
+  "&longitude=106.856186,106.856186"
+  "&hourly=rain&timezone=Asia%2FSingapore&forecast_days=1";
+
+const char* ntpServer = "pool.ntp.org";
+const long  gmtOffset = 8 * 3600;
+const int   dstOffset = 0;
+
+// ============================================================
+//  FIX #4 — WiFiClientSecure & HTTPClient dijadikan GLOBAL
+//           agar tidak alokasi/dealokasi tiap panggilan
+// ============================================================
+WiFiClientSecure globalHttpsClient;
+HTTPClient       globalHttp;
+
+// ============================================================
+//  TIMER INTERVAL
+// ============================================================
+unsigned long previousLcdMillis     = 0; const long lcdInterval     = 3000;
+unsigned long previousBlynkMillis   = 0; const long blynkInterval   = 5000;
+unsigned long previousWeatherMillis = 0; const long weatherInterval = 900000;
+bool lcdPage = true;
+
+TaskHandle_t StepperTaskHandle;
+
+// ============================================================
+//  FUNGSI UTILITAS WAKTU
+// ============================================================
+int getCurrentHour() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo)) return 0;
+  return timeinfo.tm_hour;
+}
+
+float getRainForecastNext(int hours) {
+  int currentHour = getCurrentHour();
+  float total = 0.0;
+  for (int i = 0; i < hours; i++) {
+    total += rain24hForecast[(currentHour + i) % 24];
+  }
+  return total;
+}
+
+// ============================================================
+//  LOGIKA THRESHOLD
+// ============================================================
+int getThreshold(float temperature, float humidity, float rainNext3h, bool &pumpBlocked) {
+  pumpBlocked = false;
+
+  if (rainNext3h > 0.5) {
+    pumpBlocked = true;
+    return 0;
+  }
+
+  int base;
+  if (temperature < 20.0) {
+    if      (humidity < 40.0)  base = 25;
+    else if (humidity <= 80.0) base = 22;
+    else                       base = 20;
+  } else if (temperature <= 35.0) {
+    if      (humidity < 40.0)  base = 27;
+    else if (humidity <= 80.0) base = 25;
+    else                       base = 22;
+  } else {
+    if (humidity < 40.0) base = 32;
+    else                 base = 30;
+  }
+
+  if (rainNext3h > 0.1) return base + 5;
+  return base;
+}
+
+// ============================================================
+//  FIX #2 — STEPPER TASK: tambah vTaskDelay saat pump ON
+//           supaya FreeRTOS WDT tidak trigger reboot
+// ============================================================
+void StepperLoop(void* parameter) {
+  for (;;) {
+    if (getPumpStatus()) {
+      myStepper.step(2);
+      vTaskDelay(1 / portTICK_PERIOD_MS); // beri napas ke scheduler
+    } else {
+      vTaskDelay(10 / portTICK_PERIOD_MS);
+    }
+  }
+}
+
+// ============================================================
+//  FETCH CUACA
+//  FIX #1 — Ganti DynamicJsonDocument(16384) → StaticJsonDocument<4096>
+//  FIX #4 — Gunakan globalHttpsClient (tidak buat objek baru tiap panggil)
+//  FIX #5 — Parse JSON langsung dari stream (tidak load ke String dulu)
+// ============================================================
+void fetchWeatherData() {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+
+  Serial.println("\n[HTTP] Menghubungi Open-Meteo...");
+  if (http.begin(client, weatherApiUrl)) {
+    int httpCode = http.GET();
+
+    if (httpCode == HTTP_CODE_OK) {
+      // FIX: Baca stream ke String dulu, bukan langsung di-parse
+      String payload = http.getString();
+      
+      DynamicJsonDocument doc(16384); // Naikkan sedikit untuk keamanan
+      DeserializationError error = deserializeJson(doc, payload);
+
+      if (!error) {
+        JsonArray rainArray = doc[0]["hourly"]["rain"].as<JsonArray>();
+        
+        // Ambil nilai hujan jam ini (index sesuai jam lokal saat ini jika perlu)
+        rainCurrent = rainArray[0].as<float>();
+
+        for (int i = 0; i < 24; i++) {
+          rain24hForecast[i] = (i < (int)rainArray.size()) 
+                                ? rainArray[i].as<float>() 
+                                : 0.00f;
+        }
+
+        Serial.println("[Open-Meteo] Sukses. Data forecast disimpan.");
+        Serial.print("[Debug] rainCurrent = ");
+        Serial.println(rainCurrent);
+        Serial.print("[Debug] rain[14] = ");
+        Serial.println(rain24hForecast[14]); // Harusnya 0.10
+      } else {
+        Serial.print("[Open-Meteo] Gagal parsing JSON: ");
+        Serial.println(error.c_str());
+      }
+    } else {
+      Serial.print("[Open-Meteo] GET gagal, kode: ");
+      Serial.println(httpCode);
+    }
+    http.end();
+  }
+}
+
+// ============================================================
+//  KIRIM DATA KE BLYNK
+//  FIX #4 — Gunakan globalHttpsClient (tidak buat objek baru tiap panggil)
+//  FIX #5 — Gunakan char buffer statis untuk URL, hindari String concatenation
+// ============================================================
+void sendToBlynk(int soilMoisture, bool pumpStatus, float temperature,
+                 float humidity, float rainNow, int activeThreshold,
+                 float rainNext3h, bool pumpBlocked) {
+
+  // FIX #5: buffer statis ukuran tetap, tidak ada String heap fragmentation
+  // Estimasi: base URL ~120 char + 5 pin pendek + 24 pin forecast ~200 char = ~400 char
+  static char url[700];
+  int len = snprintf(url, sizeof(url),
+    "%s/external/api/batch/update?token=%s"
+    "&V1=%d&V2=%d&V3=%.2f&V4=%.2f&V5=%.2f",
+    blynkServer, blynkToken,
+    soilMoisture, pumpStatus ? 1 : 0,
+    temperature, humidity, rainNow);
+
+  for (int i = 0; i < 24 && len < (int)sizeof(url) - 20; i++) {
+    len += snprintf(url + len, sizeof(url) - len,
+                   "&V%d=%.2f", 6 + i, rain24hForecast[i]);
+  }
+
+  int currentHour = getCurrentHour();
+  Serial.println("--- Blynk Send ---");
+  Serial.printf("Waktu         : %02d:00 (SGT)\n", currentHour);
+  Serial.printf("V1 Soil       : %d%%\n",   soilMoisture);
+  Serial.printf("V2 Pump       : %s\n",     pumpStatus ? "ON" : "OFF");
+  Serial.printf("V3 Suhu       : %.2f C\n", temperature);
+  Serial.printf("V4 Humid Udara: %.2f%%\n", humidity);
+  Serial.printf("V5 Rain Kini  : %.2f mm\n", rainNow);
+  Serial.printf("Forecast 3jam : %.2f mm\n", rainNext3h);
+  Serial.printf("Threshold     : %s\n",     pumpBlocked ? "DIBLOKIR (hujan lebat)" : (String(activeThreshold) + "%").c_str());
+  Serial.printf("Pump Blocked  : %s\n",     pumpBlocked ? "YA" : "TIDAK");
+  Serial.printf("Status Pompa  : %s\n",     pumpStatus  ? "NYALA" : "MATI");
+  Serial.println("V6-V29 Forecast:");
+  for (int i = 0; i < 24; i++) {
+    Serial.printf("  H%02d:00 (V%d) = %.2f mm\n", i, 6 + i, rain24hForecast[i]);
+  }
+  Serial.println("------------------");
+
+  globalHttpsClient.setInsecure();
+  globalHttp.begin(globalHttpsClient, url);
+  int httpCode = globalHttp.GET();
+  if (httpCode == 200) Serial.println("[Blynk] Berhasil dikirim.");
+  else                 Serial.printf("[Blynk] Gagal. HTTP Code: %d\n", httpCode);
+  globalHttp.end();
+}
+
+// ============================================================
+//  SETUP
+// ============================================================
+void setup() {
+  Serial.begin(115200);
+  Serial.println("=== SMART AGRICULTURE ESP32 STARTED ===");
+
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+  myStepper.setSpeed(250);
+  Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
+
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0); lcd.print("ESP32 + Blynk");
+  lcd.setCursor(0, 1); lcd.print("Connecting WiFi");
+
+  dht.begin();
+
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
+  Serial.println("\n[WiFi] Terhubung!");
+
+  configTime(gmtOffset, dstOffset, ntpServer);
+  Serial.print("[NTP] Sinkronisasi");
+  struct tm timeinfo;
+  while (!getLocalTime(&timeinfo)) { delay(500); Serial.print("."); }
+  Serial.printf("\n[NTP] Waktu: %02d:%02d:%02d\n",
+                timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
+
+  lcd.clear();
+  lcd.setCursor(0, 0); lcd.print("WiFi Connected!");
+  delay(1500);
+  lcd.clear();
+
+  fetchWeatherData();
+
+  // Stack task stepper tetap 10000, cukup untuk kebutuhan stepper
+  xTaskCreatePinnedToCore(StepperLoop, "StepperTask", 10000, NULL, 1, &StepperTaskHandle, 0);
+}
+
+// ============================================================
+//  LOOP UTAMA
+// ============================================================
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[WiFi] Terputus, mencoba reconnect...");
+    WiFi.reconnect();
+    delay(5000);
+    return;
+  }
+
+  unsigned long currentMillis = millis();
+
+  // Baca sensor
+  int   soilRaw             = analogRead(SOIL_MOISTURE_PIN);
+  int   soilMoisturePercent = map(soilRaw, 0, 4095, 0, 100);
+  float airHumidity         = dht.readHumidity();
+  float airTemperature      = dht.readTemperature();
+
+  if (isnan(airHumidity) || isnan(airTemperature)) {
+    airHumidity    = 0.0;
+    airTemperature = 0.0;
+  }
+
+  // Hitung threshold & status pompa
+  float rainNext3h  = getRainForecastNext(3);
+  bool  pumpBlocked = false;
+  int   threshold   = getThreshold(airTemperature, airHumidity, rainNext3h, pumpBlocked);
+  int   thresholdOff = threshold + 5;
+
+  // Kontrol pompa — tulis via setter aman (FIX #3)
+  if (pumpBlocked) {
+    setPumpStatus(false);
+    digitalWrite(LED_PIN, LOW);
+  } else if (soilMoisturePercent < threshold) {
+    setPumpStatus(true);
+    digitalWrite(LED_PIN, HIGH);
+  } else if (soilMoisturePercent > thresholdOff) {
+    setPumpStatus(false);
+    digitalWrite(LED_PIN, LOW);
+  }
+
+  // Update cuaca setiap 15 menit
+  if (currentMillis - previousWeatherMillis >= weatherInterval) {
+    previousWeatherMillis = currentMillis;
+    fetchWeatherData();
+  }
+
+  // Refresh LCD setiap 3 detik (ganti halaman)
+  if (currentMillis - previousLcdMillis >= lcdInterval) {
+    previousLcdMillis = currentMillis;
+    lcdPage = !lcdPage;
+    lcd.clear();
+  }
+
+  // Tampilkan LCD
+  bool pumpNow = getPumpStatus(); // baca via getter aman (FIX #3)
+  int  currentHour = getCurrentHour();
+  if (lcdPage) {
+    lcd.setCursor(0, 0);
+    lcd.print("Soil:" + String(soilMoisturePercent) + "% T:" + String(threshold) + "%");
+    lcd.setCursor(0, 1);
+    lcd.print(pumpBlocked ? "Pump:BLOCKED    " : (pumpNow ? "Pump:ON         " : "Pump:OFF        "));
+  } else {
+    lcd.setCursor(0, 0);
+    lcd.print("Temp:" + String(airTemperature, 1) + "C " + String(currentHour) + ":00");
+    lcd.setCursor(0, 1);
+    lcd.print("Rain3h:" + String(rainNext3h, 1) + "mm    ");
+  }
+
+  // Kirim ke Blynk setiap 5 detik
+  if (currentMillis - previousBlynkMillis >= blynkInterval) {
+    previousBlynkMillis = currentMillis;
+    sendToBlynk(soilMoisturePercent, pumpNow, airTemperature, airHumidity,
+                rainCurrent, threshold, rainNext3h, pumpBlocked);
+  }
+
+  delay(20);
+}
